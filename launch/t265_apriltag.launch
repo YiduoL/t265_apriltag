@@ -1,0 +1,25 @@
+<launch>
+  <!-- Arguments you can override:  roslaunch t265_apriltag t265_apriltag.launch tag_size:=0.144 view:=false -->
+  <arg name="tag_size" default="0.144"/>   <!-- black-square edge, metres (8 cells x 1.8 cm) -->
+  <arg name="fov_deg"  default="100"/>
+  <arg name="view"     default="true"/>    <!-- open rqt_image_view on the debug image -->
+  <arg name="camera"   default="true"/>    <!-- also start the RealSense T265 driver -->
+
+  <!-- 1) RealSense driver: publishes /camera/fisheye1/image_raw, /camera/fisheye1/camera_info, /camera/odom/sample ... -->
+  <include if="$(arg camera)" file="$(find realsense2_camera)/launch/rs_t265.launch">
+    <arg name="enable_fisheye1" value="true"/>
+    <arg name="enable_fisheye2" value="true"/>
+  </include>
+
+  <!-- 2) Our node. Its generic input names are remapped onto the driver's topics. -->
+  <node pkg="t265_apriltag" type="tag_detector_node.py" name="t265_apriltag" output="screen">
+    <remap from="fisheye/image_raw"   to="/camera/fisheye1/image_raw"/>
+    <remap from="fisheye/camera_info" to="/camera/fisheye1/camera_info"/>
+    <param name="tag_size" value="$(arg tag_size)"/>
+    <param name="fov_deg"  value="$(arg fov_deg)"/>
+  </node>
+
+  <!-- 3) Viewer for the annotated image. -->
+  <node if="$(arg view)" pkg="rqt_image_view" type="rqt_image_view" name="tag_view"
+        args="/t265_apriltag/debug_image"/>
+</launch>
