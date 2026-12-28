@@ -3,7 +3,11 @@
   <arg name="tag_size" default="0.144"/>   <!-- black-square edge, metres (8 cells x 1.8 cm) -->
   <arg name="fov_deg"  default="100"/>
   <arg name="view"     default="true"/>    <!-- open rqt_image_view on the debug image -->
-  <arg name="camera"   default="true"/>    <!-- also start the RealSense T265 driver -->
+  <!-- Also start the RealSense T265 driver. Keep false if anything else already runs it (e.g. the drone's
+       localization): a second driver with the same name shuts the first one down. -->
+  <arg name="camera"   default="false"/>
+  <!-- true if the printed tag is an official AprilTag picture, false if OpenCV generated it (see README) -->
+  <arg name="tag_rot180" default="false"/>
 
   <!-- 1) RealSense driver: publishes /camera/fisheye1/image_raw, /camera/fisheye1/camera_info, /camera/odom/sample ... -->
   <include if="$(arg camera)" file="$(find realsense2_camera)/launch/rs_t265.launch">
@@ -17,6 +21,7 @@
     <remap from="fisheye/camera_info" to="/camera/fisheye1/camera_info"/>
     <param name="tag_size" value="$(arg tag_size)"/>
     <param name="fov_deg"  value="$(arg fov_deg)"/>
+    <param name="tag_rot180" value="$(arg tag_rot180)"/>
   </node>
 
   <!-- 3) Viewer for the annotated image. -->
