@@ -19,6 +19,10 @@ Parameters:
   ~fov_deg    (float, deg) horizontal FOV of the rectified view default 100
   ~out_size   (int, px)    rectified image is out_size x out_size default 700
   ~publish_tf (bool)       broadcast tag_<id> frames            default true
+  ~tag_rot180 (bool)       turn the tag frame 180 deg about its normal, default false.
+                           OpenCV's 36h11 pictures are upside down compared with the official AprilTag
+                           ones: use true if the printed tag is an official picture.
+  ~min_ambiguity_ratio (float)  see TagDetection.orientation_reliable, default 2.0
 """
 import math
 
@@ -50,18 +54,35 @@ def rot_to_quat(R):
     return ((R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s)
 
 
+def number_param(name, default, low, high):
+    """Read a numeric parameter; stop the node if it is not a number in [low, high]."""
+    value = rospy.get_param(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError("parameter %s = %r is invalid, expected a number from %g to %g" % (name, value, low, high))
+    return value
+
+
+def reproj_rms(obj_pts, img_pts, rvec, tvec, K):
+    """RMS distance (px) between the measured corners and the corners predicted by a pose."""
+    proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K, None)
+    return float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img_pts) ** 2, axis=1))))
+
+
 class TagDetectorNode:
     def __init__(self):
         # ---- parameters (rosparam, set from the launch file) ----
-        self.tag_size = rospy.get_param("~tag_size", 0.144)
-        self.fov_deg = rospy.get_param("~fov_deg", 100.0)
-        self.out_size = int(rospy.get_param("~out_size", 700))
+        self.tag_size = float(number_param("~tag_size", 0.144, 0.01, 1.0))   # metres, not cm
+        self.fov_deg = float(number_param("~fov_deg", 100.0, 10.0, 150.0))
+        self.out_size = int(number_param("~out_size", 700, 100, 3000))
         self.publish_tf = rospy.get_param("~publish_tf", True)
+        self.tag_rot180 = rospy.get_param("~tag_rot180", False)
+        self.min_ambiguity_ratio = float(number_param("~min_ambiguity_ratio", 2.0, 1.0, 100.0))
 
         self.bridge = CvBridge()
-        self.maps = None          # undistortion lookup tables, built from the first CameraInfo
-        self.K_rect = None
-        self.info_rect = None
+        # (map1, map2, K_rect, info_rect, (width, height)), built from CameraInfo. Replaced as a whole,
+        # because on_info and on_image run in different threads.
+        self.calib = None
+        self.calib_key = None     # the CameraInfo values self.calib was built from
 
         aruco = cv2.aruco
         self.aruco = aruco
@@ -87,41 +108,81 @@ class TagDetectorNode:
         rospy.loginfo("tag_detector_node: tag_size=%.3f m, rectified %dx%d @ %.0f deg",
                       self.tag_size, self.out_size, self.out_size, self.fov_deg)
 
-    # Build the fisheye -> pinhole remap tables once, from the camera's own calibration.
+    # Build the fisheye -> pinhole remap tables from the camera's own calibration; rebuild if it changes.
     def on_info(self, msg):
-        if self.maps is not None:
+        key = (msg.width, msg.height, msg.distortion_model, tuple(msg.K), tuple(msg.D))
+        if key == self.calib_key:
+            return
+        if (msg.distortion_model != "equidistant" or len(msg.D) < 4 or msg.width <= 0 or msg.height <= 0
+                or not np.all(np.isfinite(list(msg.K) + list(msg.D))) or msg.K[0] <= 0 or msg.K[4] <= 0):
+            rospy.logerr_throttle(5, "ignoring invalid camera_info: model=%r size=%dx%d K=%s D=%s" % (
+                msg.distortion_model, msg.width, msg.height, list(msg.K), list(msg.D)))
             return
         K = np.array(msg.K, dtype=np.float64).reshape(3, 3)
         D = np.array(msg.D[:4], dtype=np.float64).reshape(4, 1)
         n = self.out_size
         f = (n / 2.0) / math.tan(math.radians(self.fov_deg / 2.0))
-        self.K_rect = np.array([[f, 0, n / 2.0], [0, f, n / 2.0], [0, 0, 1]], dtype=np.float64)
-        self.maps = cv2.fisheye.initUndistortRectifyMap(K, D, np.eye(3), self.K_rect, (n, n), cv2.CV_16SC2)
+        K_rect = np.array([[f, 0, n / 2.0], [0, f, n / 2.0], [0, 0, 1]], dtype=np.float64)
+        map1, map2 = cv2.fisheye.initUndistortRectifyMap(K, D, np.eye(3), K_rect, (n, n), cv2.CV_16SC2)
 
         info = CameraInfo()
         info.width = info.height = n
         info.distortion_model = "plumb_bob"
         info.D = [0.0] * 5
-        info.K = self.K_rect.ravel().tolist()
+        info.K = K_rect.ravel().tolist()
         info.R = np.eye(3).ravel().tolist()
         info.P = [f, 0, n / 2.0, 0, 0, f, n / 2.0, 0, 0, 0, 1, 0]
-        self.info_rect = info
+        self.calib = (map1, map2, K_rect, info, (msg.width, msg.height))
+        self.calib_key = key
         rospy.loginfo("got camera_info (%s), fx=%.1f -> rectified f=%.1f", msg.distortion_model, K[0, 0], f)
 
+    def solve_pose(self, img_pts, K_rect):
+        """Four corners -> (rvec, tvec, R, reliable), or None.
+
+        A flat square seen almost head-on or from far away fits two different tilts. The better fit is
+        returned; reliable is False when the other one is clearly different and fits nearly as well.
+        """
+        # OpenCV 4.2 raises an error unless a float array is passed for reprojectionError.
+        count, rvecs, tvecs, _ = cv2.solvePnPGeneric(self.obj_pts, img_pts, K_rect, None,
+                                                     flags=cv2.SOLVEPNP_IPPE_SQUARE,
+                                                     reprojectionError=np.zeros((2, 1)))
+        sols = [(reproj_rms(self.obj_pts, img_pts, r, t, K_rect), r, t) for r, t in zip(rvecs, tvecs)
+                if np.all(np.isfinite(r)) and np.all(np.isfinite(t)) and t[2] > 0]
+        if not count or not sols:
+            return None
+        sols.sort(key=lambda s: s[0])
+        err, rvec, tvec = sols[0]
+        R, _ = cv2.Rodrigues(rvec)
+        reliable = True
+        if len(sols) > 1:
+            R2, _ = cv2.Rodrigues(sols[1][1])
+            angle = math.degrees(math.acos(max(-1.0, min(1.0, float(R[:, 2].dot(R2[:, 2]))))))
+            reliable = angle < 10.0 or sols[1][0] >= self.min_ambiguity_ratio * err
+        if self.tag_rot180:
+            R = R.dot(np.diag([-1.0, -1.0, 1.0]))
+            rvec, _ = cv2.Rodrigues(R)
+        return rvec, tvec, R, reliable
+
     def on_image(self, msg):
-        if self.maps is None:
+        calib = self.calib
+        if calib is None:
             rospy.logwarn_throttle(5, "waiting for camera_info ...")
             return
+        map1, map2, K_rect, info_rect, size = calib
+        if (msg.width, msg.height) != size:
+            rospy.logerr_throttle(5, "image is %dx%d but camera_info is for %dx%d, skipping" % (
+                msg.width, msg.height, size[0], size[1]))
+            return
         raw = self.bridge.imgmsg_to_cv2(msg, "mono8")
-        rect = cv2.remap(raw, self.maps[0], self.maps[1], cv2.INTER_LINEAR)
+        rect = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR)
 
         # Same timestamp and frame as the input: the rectified image is the same camera, just re-projected.
         header = msg.header
         rect_msg = self.bridge.cv2_to_imgmsg(rect, "mono8")
         rect_msg.header = header
         self.pub_rect.publish(rect_msg)
-        self.info_rect.header = header
-        self.pub_info.publish(self.info_rect)
+        info_rect.header = header
+        self.pub_info.publish(info_rect)
 
         corners, ids, _ = self.aruco.detectMarkers(rect, self.dictionary, parameters=self.params)
         det_arr = TagDetectionArray(header=header)
@@ -135,12 +196,11 @@ class TagDetectorNode:
                 self.aruco.drawDetectedMarkers(vis, corners, ids)
             for c, tag_id in zip(corners, ids.ravel()):
                 img_pts = c.reshape(4, 2).astype(np.float64)
-                ok, rvec, tvec = cv2.solvePnP(self.obj_pts, img_pts, self.K_rect, zero_d,
-                                              flags=cv2.SOLVEPNP_IPPE_SQUARE)
-                if not ok:
+                solved = self.solve_pose(img_pts, K_rect)
+                if solved is None:
                     continue
+                rvec, tvec, R, reliable = solved
                 t = tvec.ravel()
-                R, _ = cv2.Rodrigues(rvec)
                 qx, qy, qz, qw = rot_to_quat(R)
 
                 pose = Pose()
@@ -148,11 +208,12 @@ class TagDetectorNode:
                 pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = qx, qy, qz, qw
 
                 det = TagDetection(id=int(tag_id), size=self.tag_size, distance=float(np.linalg.norm(t)),
-                                   pose=pose, corners=img_pts.ravel().tolist())
+                                   pose=pose, orientation_reliable=reliable, corners=img_pts.ravel().tolist())
                 det_arr.detections.append(det)
                 pose_arr.poses.append(pose)
 
-                if self.tf_br is not None:
+                # TF cannot carry the flag, so a doubtful orientation is not broadcast.
+                if self.tf_br is not None and reliable:
                     tf = TransformStamped()
                     tf.header = header
                     tf.child_frame_id = "tag_%d" % tag_id
@@ -161,9 +222,9 @@ class TagDetectorNode:
                     self.tf_br.sendTransform(tf)
 
                 if want_debug:
-                    self.aruco.drawAxis(vis, self.K_rect, zero_d, rvec, tvec, self.tag_size * 0.6)
+                    self.aruco.drawAxis(vis, K_rect, zero_d, rvec, tvec, self.tag_size * 0.6)
                     cx, cy = img_pts.mean(0).astype(int)
-                    cv2.putText(vis, "id%d %.2fm" % (tag_id, det.distance), (cx - 50, cy - 25),
+                    cv2.putText(vis, "id%d %.2fm%s" % (tag_id, det.distance, "" if reliable else " ?"), (cx - 50, cy - 25),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
 
         self.pub_det.publish(det_arr)

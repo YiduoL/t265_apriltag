@@ -22,9 +22,12 @@ Tested on a Jetson Orin NX (Ubuntu 20.04, ROS Noetic, librealsense 2.53.1, OpenC
         +-- /t265_apriltag/detections         t265_apriltag/TagDetectionArray
         +-- /t265_apriltag/poses              geometry_msgs/PoseArray
         +-- /tf                               camera_fisheye1_optical_frame -> tag_<id>
+                                                (only while the orientation is reliable)
 ```
 
 Poses are in the camera optical frame: x right, y down, z forward (metres).
+
+Tag frame, looking at the upright tag: x right, y up, z out of the paper towards the viewer. OpenCV's 36h11 pictures are rotated 180 deg compared with the official AprilTag ones, so `tag_rot180` must match the printed tag. To check, hold the paper upright and look at the debug image: the red axis (x) must point right and the green axis (y) up. If both are reversed, change `tag_rot180`.
 
 ## Messages
 
@@ -36,6 +39,7 @@ Poses are in the camera optical frame: x right, y down, z forward (metres).
 | `size` | float64 | black-square edge used for PnP (m) |
 | `distance` | float64 | camera to tag centre (m) |
 | `pose` | geometry_msgs/Pose | tag pose in the camera optical frame |
+| `orientation_reliable` | bool | false when two different tilts fit almost equally well (tag seen head-on or far away): use the position, not the orientation |
 | `corners` | float64[8] | corner pixels in the rectified image |
 
 `TagDetectionArray.msg`: `std_msgs/Header header` + `TagDetection[] detections`.
@@ -54,17 +58,22 @@ source devel/setup.bash
 ## Run
 
 ```bash
-roslaunch t265_apriltag t265_apriltag.launch tag_size:=0.144
+# the T265 driver is already running (with enable_fisheye1:=true)
+roslaunch t265_apriltag t265_apriltag.launch
+
+# nothing else is using the T265: also start its driver
+roslaunch t265_apriltag t265_apriltag.launch camera:=true
 ```
 
-This starts the T265 driver, the detector and an `rqt_image_view` window on the debug image.
+Both start the detector and an `rqt_image_view` window on the debug image. Never use `camera:=true` while another program runs the T265: it can shut that driver down.
 
 | arg | default | meaning |
 |---|---|---|
 | `tag_size` | 0.144 | edge of the **black square** in metres (36h11: 8 cells; e.g. 8 x 1.8 cm = 0.144) |
 | `fov_deg` | 100 | horizontal FOV of the rectified image |
 | `view` | true | open `rqt_image_view` |
-| `camera` | true | also launch `rs_t265.launch` (set false if the driver is already running) |
+| `camera` | false | also launch `rs_t265.launch` (only if no other program uses the T265) |
+| `tag_rot180` | false | true if the printed tag is an official AprilTag picture |
 
 Over SSH, either `export DISPLAY=:0` first or pass `view:=false`.
 
