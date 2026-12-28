@@ -11,7 +11,9 @@ Publishes (in this node's private namespace, e.g. /t265_apriltag/...):
   ~camera_info_rect     sensor_msgs/CameraInfo   pinhole intrinsics of ~image_rect (no distortion)
   ~debug_image          sensor_msgs/Image        ~image_rect with tag outlines, axes and distances drawn
   ~detections           t265_apriltag/TagDetectionArray   id, distance, pose, corners of every tag
-  ~poses                geometry_msgs/PoseArray  same poses, viewable in RViz
+  ~detections_body      t265_apriltag/TagDetectionArray   same tags relative to the drone body (~body_frame),
+                                                 sent only while a tag is seen and the camera mounting is in TF
+  ~poses                geometry_msgs/PoseArray  same poses as ~detections, viewable in RViz
   TF                    <camera optical frame> -> tag_<id>
 
 Parameters:
@@ -22,6 +24,7 @@ Parameters:
   ~tag_rot180 (bool)       turn the tag frame 180 deg about its normal, default false.
                            OpenCV's 36h11 pictures are upside down compared with the official AprilTag
                            ones: use true if the printed tag is an official picture.
+  ~body_frame (string)     drone body frame for ~detections_body, default base_link
   ~min_ambiguity_ratio (float)  see TagDetection.orientation_reliable, default 2.0
 """
 import math
@@ -33,6 +36,7 @@ import tf2_ros
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Pose, PoseArray, TransformStamped
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Header
 
 from t265_apriltag.msg import TagDetection, TagDetectionArray
 
@@ -52,6 +56,21 @@ def rot_to_quat(R):
         return ((R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s, (R[0, 2] - R[2, 0]) / s)
     s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
     return ((R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s)
+
+
+def quat_to_rot(q):
+    """(x, y, z, w), any length -> 3x3 rotation matrix."""
+    x, y, z, w = np.array(q, dtype=np.float64) / np.linalg.norm(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def make_pose(R, t):
+    pose = Pose()
+    pose.position.x, pose.position.y, pose.position.z = t
+    pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = rot_to_quat(R)
+    return pose
 
 
 def number_param(name, default, low, high):
@@ -78,6 +97,8 @@ class TagDetectorNode:
         self.tag_rot180 = rospy.get_param("~tag_rot180", False)
         self.min_ambiguity_ratio = float(number_param("~min_ambiguity_ratio", 2.0, 1.0, 100.0))
 
+        self.body_frame = rospy.get_param("~body_frame", "base_link")
+
         self.bridge = CvBridge()
         # (map1, map2, K_rect, info_rect, (width, height)), built from CameraInfo. Replaced as a whole,
         # because on_info and on_image run in different threads.
@@ -98,8 +119,13 @@ class TagDetectorNode:
         self.pub_info = rospy.Publisher("~camera_info_rect", CameraInfo, queue_size=1)
         self.pub_debug = rospy.Publisher("~debug_image", Image, queue_size=1)
         self.pub_det = rospy.Publisher("~detections", TagDetectionArray, queue_size=10)
+        self.pub_body = rospy.Publisher("~detections_body", TagDetectionArray, queue_size=10)
         self.pub_poses = rospy.Publisher("~poses", PoseArray, queue_size=10)
         self.tf_br = tf2_ros.TransformBroadcaster() if self.publish_tf else None
+
+        # where the camera sits on the body is read from TF
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
         # ---- subscribers (callbacks run in rospy's subscriber threads) ----
         rospy.Subscriber("fisheye/camera_info", CameraInfo, self.on_info, queue_size=1)
@@ -163,6 +189,28 @@ class TagDetectorNode:
             rvec, _ = cv2.Rodrigues(R)
         return rvec, tvec, R, reliable
 
+    def camera_in_body(self, camera_frame):
+        """Camera mounting (R, t) in the body frame from TF, or None if it is not known."""
+        try:
+            # Time(0) = latest: the camera is fixed to the body, so the image time does not matter.
+            tf = self.tf_buffer.lookup_transform(self.body_frame, camera_frame, rospy.Time(0)).transform
+        except tf2_ros.TransformException as e:
+            rospy.logwarn_throttle(5, "tag seen, but ~detections_body not sent, camera mounting unknown: %s" % e)
+            return None
+        q, p = tf.rotation, tf.translation
+        return quat_to_rot((q.x, q.y, q.z, q.w)), np.array([p.x, p.y, p.z])
+
+    def to_body(self, det_arr, cam_poses, R_bc, t_bc):
+        """The same detections, with pose and distance measured from the body frame's origin."""
+        header = Header(stamp=det_arr.header.stamp, frame_id=self.body_frame)
+        out = TagDetectionArray(header=header)
+        for d, (R, t) in zip(det_arr.detections, cam_poses):
+            t_body = R_bc.dot(t) + t_bc
+            out.detections.append(TagDetection(
+                id=d.id, size=d.size, distance=float(np.linalg.norm(t_body)), pose=make_pose(R_bc.dot(R), t_body),
+                orientation_reliable=d.orientation_reliable, corners=d.corners))
+        return out
+
     def on_image(self, msg):
         calib = self.calib
         if calib is None:
@@ -187,6 +235,7 @@ class TagDetectorNode:
         corners, ids, _ = self.aruco.detectMarkers(rect, self.dictionary, parameters=self.params)
         det_arr = TagDetectionArray(header=header)
         pose_arr = PoseArray(header=header)
+        cam_poses = []            # (R, t) of each entry of det_arr
         want_debug = self.pub_debug.get_num_connections() > 0
         vis = cv2.cvtColor(rect, cv2.COLOR_GRAY2BGR) if want_debug else None
         zero_d = np.zeros(5)
@@ -201,15 +250,12 @@ class TagDetectorNode:
                     continue
                 rvec, tvec, R, reliable = solved
                 t = tvec.ravel()
-                qx, qy, qz, qw = rot_to_quat(R)
-
-                pose = Pose()
-                pose.position.x, pose.position.y, pose.position.z = t
-                pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = qx, qy, qz, qw
+                pose = make_pose(R, t)
 
                 det = TagDetection(id=int(tag_id), size=self.tag_size, distance=float(np.linalg.norm(t)),
                                    pose=pose, orientation_reliable=reliable, corners=img_pts.ravel().tolist())
                 det_arr.detections.append(det)
+                cam_poses.append((R, t))
                 pose_arr.poses.append(pose)
 
                 # TF cannot carry the flag, so a doubtful orientation is not broadcast.
@@ -229,6 +275,9 @@ class TagDetectorNode:
 
         self.pub_det.publish(det_arr)
         self.pub_poses.publish(pose_arr)
+        mount = self.camera_in_body(header.frame_id) if cam_poses else None
+        if mount is not None:
+            self.pub_body.publish(self.to_body(det_arr, cam_poses, *mount))
 
         if want_debug:
             cv2.putText(vis, "tag size %.3f m   tags: %d" % (self.tag_size, len(det_arr.detections)),

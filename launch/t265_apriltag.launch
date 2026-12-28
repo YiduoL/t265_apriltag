@@ -9,6 +9,12 @@
   <!-- true if the printed tag is an official AprilTag picture, false if OpenCV generated it (see README) -->
   <arg name="tag_rot180" default="false"/>
 
+  <!-- Where the T265 sits on the drone: "x y z yaw pitch roll" of camera_pose_frame in base_link, metres and
+       radians (x forward, y left, z up). Leave empty if the drone's own software already publishes this. -->
+  <arg name="mount" default=""/>
+  <node unless="$(eval mount == '')" pkg="tf2_ros" type="static_transform_publisher" name="t265_mount"
+        args="$(arg mount) base_link camera_pose_frame"/>
+
   <!-- 1) RealSense driver: publishes /camera/fisheye1/image_raw, /camera/fisheye1/camera_info, /camera/odom/sample ... -->
   <include if="$(arg camera)" file="$(find realsense2_camera)/launch/rs_t265.launch">
     <arg name="enable_fisheye1" value="true"/>
