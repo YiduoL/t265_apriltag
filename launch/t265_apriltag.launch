@@ -1,6 +1,7 @@
 <launch>
-  <!-- Arguments you can override:  roslaunch t265_apriltag t265_apriltag.launch tag_size:=0.144 view:=false -->
-  <arg name="tag_size" default="0.144"/>   <!-- black-square edge, metres (8 cells x 1.8 cm) -->
+  <!-- Arguments you can override:  roslaunch t265_apriltag t265_apriltag.launch tag_size:=0.3008 view:=false -->
+  <arg name="tag_size" default="0.3008"/>   <!-- black-square edge, metres (8 cells x 3.76 cm; 37.6 cm with the white border) -->
+  <arg name="tag_ids" default="0"/>       <!-- only these ids are reported, e.g. "0" or "0,3"; "all" = every id (all taken to be tag_size) -->
   <arg name="fov_deg"  default="100"/>
   <arg name="view"     default="true"/>    <!-- open rqt_image_view on the debug image -->
   <!-- Also start the RealSense T265 driver. Keep false if anything else already runs it (e.g. the drone's
@@ -28,6 +29,7 @@
     <remap from="fisheye/image_raw"   to="/camera/fisheye1/image_raw"/>
     <remap from="fisheye/camera_info" to="/camera/fisheye1/camera_info"/>
     <param name="tag_size" value="$(arg tag_size)"/>
+    <param name="tag_ids" value="$(arg tag_ids)" type="str"/>
     <param name="fov_deg"  value="$(arg fov_deg)"/>
     <param name="tag_rot180" value="$(arg tag_rot180)"/>
     <param name="detector" value="$(arg detector)"/>

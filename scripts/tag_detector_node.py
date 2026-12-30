@@ -17,7 +17,10 @@ Publishes (in this node's private namespace, e.g. /t265_apriltag/...):
   TF                    <camera optical frame> -> tag_<id>
 
 Parameters:
-  ~tag_size   (float, m)   black-square edge length            default 0.144
+  ~tag_size   (float, m)   black-square edge length            default 0.3008
+  ~tag_ids    (string)     only these tag ids are reported, e.g. "0" or "0,3"; "all" = every id.  default "0"
+                           Every reported tag is taken to have ~tag_size: a tag of another size would get a
+                           wrong distance, so leave it out.
   ~fov_deg    (float, deg) horizontal FOV of the rectified view default 100
   ~out_size   (int, px)    rectified image is out_size x out_size default 700
   ~publish_tf (bool)       broadcast tag_<id> frames            default true
@@ -152,7 +155,9 @@ class CudaFinder:
 class TagDetectorNode:
     def __init__(self):
         # ---- parameters (rosparam, set from the launch file) ----
-        self.tag_size = float(number_param("~tag_size", 0.144, 0.01, 1.0))   # metres, not cm
+        self.tag_size = float(number_param("~tag_size", 0.3008, 0.01, 1.0))   # metres, not cm
+        wanted = str(rospy.get_param("~tag_ids", "0")).replace(",", " ").split()
+        self.tag_ids = None if "all" in wanted else {int(v) for v in wanted}
         self.fov_deg = float(number_param("~fov_deg", 100.0, 10.0, 150.0))
         self.out_size = int(number_param("~out_size", 700, 100, 3000))
         self.publish_tf = rospy.get_param("~publish_tf", True)
@@ -310,6 +315,9 @@ class TagDetectorNode:
             corners, ids, _ = self.aruco.detectMarkers(rect, self.dictionary, parameters=self.params)
             tags = [] if ids is None else [(int(i), c.reshape(4, 2).astype(np.float64))
                                            for i, c in zip(ids.ravel(), corners)]
+
+        if self.tag_ids is not None:              # tags of another size are left out
+            tags = [(i, c) for i, c in tags if i in self.tag_ids]
 
         # Same timestamp and frame as the input: the rectified image is the same camera, just re-projected.
         header = msg.header
