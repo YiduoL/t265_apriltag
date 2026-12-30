@@ -8,5 +8,5 @@ generate_messages(DEPENDENCIES std_msgs geometry_msgs)
 
 catkin_package(CATKIN_DEPENDS message_runtime std_msgs geometry_msgs)
 
-catkin_install_python(PROGRAMS scripts/tag_detector_node.py
+catkin_install_python(PROGRAMS scripts/tag_detector_node.py scripts/resource_monitor_node.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})

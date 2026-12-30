@@ -1,0 +1,20 @@
+<launch>
+  <!-- Writes down once a second how busy the computer is (CPU, GPU, memory, temperatures, chosen programs and
+       topics), to compare runs:  roslaunch t265_apriltag resource_monitor.launch label:=gpu
+       Stop it with Ctrl-C: it then prints the mean and the largest value of every column. -->
+  <arg name="label" default=""/>            <!-- goes into the file name -->
+  <arg name="period" default="1.0"/>        <!-- seconds between rows -->
+  <arg name="out_dir" default="~/resource_log"/>
+  <!-- a program counts if this text is in its command line; add the flight policy's name here -->
+  <arg name="processes" default="tag_detector_node,realsense2_camera,mavros_node,px4_realsense_bridge"/>
+  <!-- rate, longest gap and age of the messages; not image topics -->
+  <arg name="topics" default="/camera/odom/sample,/mavros/odometry/out,/t265_apriltag/detections"/>
+
+  <node pkg="t265_apriltag" type="resource_monitor_node.py" name="resource_monitor" output="screen">
+    <param name="label" value="$(arg label)" type="str"/>
+    <param name="period" value="$(arg period)"/>
+    <param name="out_dir" value="$(arg out_dir)" type="str"/>
+    <param name="processes" value="$(arg processes)" type="str"/>
+    <param name="topics" value="$(arg topics)" type="str"/>
+  </node>
+</launch>

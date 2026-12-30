@@ -83,7 +83,9 @@ Both start the detector and an `rqt_image_view` window on the debug image. Never
 
 | arg | default | meaning |
 |---|---|---|
-| `tag_size` | 0.144 | edge of the **black square** in metres (36h11: 8 cells; e.g. 8 x 1.8 cm = 0.144) |
+| `tag_size` | 0.3008 | edge of the **black square** in metres. 36h11: 8 of the 10 cells, so a tag that is 37.6 cm with its white border has 0.8 x 0.376 = 0.3008 |
+| `tag_ids` | 0 | only these ids are reported, e.g. `0` or `0,3`; `all` = every id. Every reported tag is taken to have `tag_size`, so a tag of another size in view must be left out: its distance would be wrong |
+| `detector` | cpu | `cuda`: find the tags on a Jetson's GPU, about 30 detections per second instead of 7. Run `gpu/build.sh` once on that Jetson first (it downloads NVIDIA's cuAprilTags library into `gpu/third_party`); without the library the node says so and uses the CPU |
 | `fov_deg` | 100 | horizontal FOV of the rectified image |
 | `view` | true | open `rqt_image_view` |
 | `camera` | false | also launch `rs_t265.launch` (only if no other program uses the T265) |
@@ -99,6 +101,27 @@ rostopic echo /t265_apriltag/detections
 rostopic hz /t265_apriltag/detections
 rqt_graph
 ```
+
+## What it costs: `resource_monitor_node.py`
+
+Writes one row a second into `~/resource_log/resources_<time>_<label>.csv`: CPU in use (all cores and each one), CPU clock, GPU load and clock, memory, swap, temperatures; CPU and memory of chosen programs; the busiest programs; and for chosen topics the rate, the longest gap and how old the messages are on arrival. The same row goes out as JSON on `/resource_monitor/status`. Stopped with Ctrl-C it prints the mean and the largest value of every column and saves that next to the CSV.
+
+```bash
+roslaunch t265_apriltag resource_monitor.launch label:=gpu
+roslaunch t265_apriltag resource_monitor.launch label:=cpu processes:=tag_detector_node,mavros_node,my_policy topics:=/camera/odom/sample,/my_policy/command
+```
+
+To compare two detectors, run it once with each while everything else runs as in flight, and compare the two summaries. `processes` counts a program if the text is in its command line (100 = one core); `topics` must not be image topics, every message is received. The node itself takes about 9 % of one core, shown in the column `this_monitor_cpu`. Power is left out where the board's sensor needs root.
+
+Measured on the drone's Jetson Orin Nano (L4T 35.5), one 0.30 m tag at 1.1 m, nothing else changed:
+
+| | `detector:=cpu` | `detector:=cuda` |
+|---|---|---|
+| detections per second | 6.5 | 30 |
+| image to output | not measured | 49 ms (worst 78) |
+| CPU of the node (100 = one core) | 111 | 30 to 55 |
+| GPU load | 0 % | 45 % |
+| T265 odometry / mavros odometry | 200 Hz / 25 Hz | 200 Hz / 25 Hz |
 
 ## Notes
 
