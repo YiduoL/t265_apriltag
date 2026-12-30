@@ -7,7 +7,7 @@ Subscribes (remap these in the launch file):
   fisheye/camera_info   sensor_msgs/CameraInfo   factory calibration (equidistant / Kannala-Brandt 4)
 
 Publishes (in this node's private namespace, e.g. /t265_apriltag/...):
-  ~image_rect           sensor_msgs/Image        undistorted pinhole image
+  ~image_rect           sensor_msgs/Image        undistorted pinhole image, only sent if somebody subscribes
   ~camera_info_rect     sensor_msgs/CameraInfo   pinhole intrinsics of ~image_rect (no distortion)
   ~debug_image          sensor_msgs/Image        ~image_rect with tag outlines, axes and distances drawn
   ~detections           t265_apriltag/TagDetectionArray   id, distance, pose, corners of every tag
@@ -25,12 +25,19 @@ Parameters:
                            OpenCV's 36h11 pictures are upside down compared with the official AprilTag
                            ones: use true if the printed tag is an official picture.
   ~body_frame (string)     drone body frame for ~detections_body, default base_link
+  ~detector (string)       cpu (default): OpenCV on the CPU, about 7 images/s on a Jetson Orin Nano.
+                           cuda: undistort and find the tags on the GPU, fast enough for every image.
+                           Needs gpu/libtagcuda.so (run gpu/build.sh once); without it the CPU is used.
+  ~cuda_lib (string)       path of libtagcuda.so, default <this package>/gpu/libtagcuda.so
   ~min_ambiguity_ratio (float)  see TagDetection.orientation_reliable, default 2.0
 """
+import ctypes
 import math
+import os
 
 import cv2
 import numpy as np
+import rospkg
 import rospy
 import tf2_ros
 from cv_bridge import CvBridge
@@ -87,6 +94,61 @@ def reproj_rms(obj_pts, img_pts, rvec, tvec, K):
     return float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - img_pts) ** 2, axis=1))))
 
 
+class CudaFinder:
+    """Undistorts the fisheye image and finds the tags on the GPU, see gpu/tagcuda.cpp."""
+
+    class Tag(ctypes.Structure):
+        _fields_ = [("id", ctypes.c_int32), ("hamming", ctypes.c_int32), ("refined", ctypes.c_int32),
+                    ("corners", ctypes.c_float * 8), ("rough", ctypes.c_float * 8)]
+
+    MAX_TAGS = 32
+    MAX_HAMMING = 2       # wrong bits accepted in a tag's code; two 36h11 codes differ in at least 11 bits
+    TILE_SIZE = 4         # px, window of cuAprilTags' adaptive threshold (NVIDIA's default)
+    ORDER = [2, 3, 0, 1]  # cuAprilTags' corner order -> the order cv2.aruco returns, so both give the same pose
+
+    def __init__(self, lib_path, K, D, K_rect, out_size, in_size, tag_size):
+        """K, D: fisheye calibration. K_rect: pinhole matrix of the out_size x out_size rectified image."""
+        self.lib = ctypes.CDLL(lib_path)
+        self.lib.tagcuda_create.restype = ctypes.c_void_p
+        self.lib.tagcuda_create.argtypes = ([ctypes.c_int] * 4 + [ctypes.c_void_p] * 2 + [ctypes.c_int]
+                                            + [ctypes.c_float] * 5 + [ctypes.c_char_p, ctypes.c_int])
+        self.lib.tagcuda_detect.restype = ctypes.c_int
+        self.lib.tagcuda_detect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                            ctypes.POINTER(self.Tag), ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.tagcuda_destroy.restype = None
+        self.lib.tagcuda_destroy.argtypes = [ctypes.c_void_p]
+        n = out_size
+        map_x, map_y = cv2.fisheye.initUndistortRectifyMap(K, D, np.eye(3), K_rect, (n, n), cv2.CV_32FC1)
+        map_x, map_y = np.ascontiguousarray(map_x, np.float32), np.ascontiguousarray(map_y, np.float32)
+        err = ctypes.create_string_buffer(256)
+        self.handle = self.lib.tagcuda_create(in_size[0], in_size[1], n, n, map_x.ctypes.data, map_y.ctypes.data,
+                                              self.TILE_SIZE, K_rect[0, 0], K_rect[1, 1], K_rect[0, 2], K_rect[1, 2],
+                                              tag_size, err, len(err))
+        if not self.handle:
+            raise RuntimeError(err.value.decode() or "tagcuda_create failed")
+        self.tags = (self.Tag * self.MAX_TAGS)()
+        self.rect = np.empty((n, n), np.uint8)
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.tagcuda_destroy(self.handle)
+
+    def find(self, raw, want_rect):
+        """Raw fisheye image -> ([(id, 4x2 corners in the rectified image)], rectified image or None).
+
+        The rectified image is only fetched from the GPU if want_rect; it is overwritten by the next call.
+        """
+        raw = np.ascontiguousarray(raw)
+        count = self.lib.tagcuda_detect(self.handle, raw.ctypes.data, raw.strides[0], self.tags, self.MAX_TAGS,
+                                        self.rect.ctypes.data if want_rect else None, None)
+        if count < 0:
+            raise RuntimeError("tagcuda_detect error %d" % count)
+        # a tag whose corners could not be refined is left out: its position would be centimetres off
+        tags = [(t.id, np.array(t.corners, dtype=np.float64).reshape(4, 2)[self.ORDER])
+                for t in self.tags[:min(count, self.MAX_TAGS)] if t.refined and t.hamming <= self.MAX_HAMMING]
+        return tags, (self.rect if want_rect else None)
+
+
 class TagDetectorNode:
     def __init__(self):
         # ---- parameters (rosparam, set from the launch file) ----
@@ -98,10 +160,15 @@ class TagDetectorNode:
         self.min_ambiguity_ratio = float(number_param("~min_ambiguity_ratio", 2.0, 1.0, 100.0))
 
         self.body_frame = rospy.get_param("~body_frame", "base_link")
+        self.detector = rospy.get_param("~detector", "cpu")
+        if self.detector not in ("cpu", "cuda"):
+            raise ValueError("parameter ~detector = %r is invalid, expected cpu or cuda" % (self.detector,))
+        self.cuda_lib = rospy.get_param("~cuda_lib", "") or os.path.join(
+            rospkg.RosPack().get_path("t265_apriltag"), "gpu", "libtagcuda.so")
 
         self.bridge = CvBridge()
-        # (map1, map2, K_rect, info_rect, (width, height)), built from CameraInfo. Replaced as a whole,
-        # because on_info and on_image run in different threads.
+        # (map1, map2, K_rect, info_rect, (width, height), CudaFinder or None), built from CameraInfo. Replaced
+        # as a whole, because on_info and on_image run in different threads.
         self.calib = None
         self.calib_key = None     # the CameraInfo values self.calib was built from
 
@@ -131,8 +198,8 @@ class TagDetectorNode:
         rospy.Subscriber("fisheye/camera_info", CameraInfo, self.on_info, queue_size=1)
         rospy.Subscriber("fisheye/image_raw", Image, self.on_image, queue_size=1, buff_size=2 ** 24)
 
-        rospy.loginfo("tag_detector_node: tag_size=%.3f m, rectified %dx%d @ %.0f deg",
-                      self.tag_size, self.out_size, self.out_size, self.fov_deg)
+        rospy.loginfo("tag_detector_node: tag_size=%.3f m, rectified %dx%d @ %.0f deg, detector %s",
+                      self.tag_size, self.out_size, self.out_size, self.fov_deg, self.detector)
 
     # Build the fisheye -> pinhole remap tables from the camera's own calibration; rebuild if it changes.
     def on_info(self, msg):
@@ -158,9 +225,16 @@ class TagDetectorNode:
         info.K = K_rect.ravel().tolist()
         info.R = np.eye(3).ravel().tolist()
         info.P = [f, 0, n / 2.0, 0, 0, f, n / 2.0, 0, 0, 0, 1, 0]
-        self.calib = (map1, map2, K_rect, info, (msg.width, msg.height))
+        finder = None
+        if self.detector == "cuda":
+            try:
+                finder = CudaFinder(self.cuda_lib, K, D, K_rect, n, (msg.width, msg.height), self.tag_size)
+            except (OSError, AttributeError, RuntimeError) as e:
+                rospy.logerr("the GPU detector cannot be used, using the slower CPU one: %s" % e)
+        self.calib = (map1, map2, K_rect, info, (msg.width, msg.height), finder)
         self.calib_key = key
-        rospy.loginfo("got camera_info (%s), fx=%.1f -> rectified f=%.1f", msg.distortion_model, K[0, 0], f)
+        rospy.loginfo("got camera_info (%s), fx=%.1f -> rectified f=%.1f, tags are found on the %s",
+                      msg.distortion_model, K[0, 0], f, "GPU" if finder is not None else "CPU")
 
     def solve_pose(self, img_pts, K_rect):
         """Four corners -> (rvec, tvec, R, reliable), or None.
@@ -216,35 +290,48 @@ class TagDetectorNode:
         if calib is None:
             rospy.logwarn_throttle(5, "waiting for camera_info ...")
             return
-        map1, map2, K_rect, info_rect, size = calib
+        map1, map2, K_rect, info_rect, size, finder = calib
         if (msg.width, msg.height) != size:
             rospy.logerr_throttle(5, "image is %dx%d but camera_info is for %dx%d, skipping" % (
                 msg.width, msg.height, size[0], size[1]))
             return
         raw = self.bridge.imgmsg_to_cv2(msg, "mono8")
-        rect = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR)
+        want_debug = self.pub_debug.get_num_connections() > 0
+        want_rect = want_debug or self.pub_rect.get_num_connections() > 0
+
+        tags = None               # [(id, 4x2 corners in the rectified image)]
+        if finder is not None:
+            try:
+                tags, rect = finder.find(raw, want_rect)
+            except RuntimeError as e:
+                rospy.logerr_throttle(5, "GPU detector failed, using the CPU for this image: %s" % e)
+        if tags is None:
+            rect = cv2.remap(raw, map1, map2, cv2.INTER_LINEAR)
+            corners, ids, _ = self.aruco.detectMarkers(rect, self.dictionary, parameters=self.params)
+            tags = [] if ids is None else [(int(i), c.reshape(4, 2).astype(np.float64))
+                                           for i, c in zip(ids.ravel(), corners)]
 
         # Same timestamp and frame as the input: the rectified image is the same camera, just re-projected.
         header = msg.header
-        rect_msg = self.bridge.cv2_to_imgmsg(rect, "mono8")
-        rect_msg.header = header
-        self.pub_rect.publish(rect_msg)
+        if self.pub_rect.get_num_connections() > 0 and rect is not None:
+            rect_msg = self.bridge.cv2_to_imgmsg(rect, "mono8")
+            rect_msg.header = header
+            self.pub_rect.publish(rect_msg)
         info_rect.header = header
         self.pub_info.publish(info_rect)
 
-        corners, ids, _ = self.aruco.detectMarkers(rect, self.dictionary, parameters=self.params)
         det_arr = TagDetectionArray(header=header)
         pose_arr = PoseArray(header=header)
         cam_poses = []            # (R, t) of each entry of det_arr
-        want_debug = self.pub_debug.get_num_connections() > 0
+        want_debug = want_debug and rect is not None
         vis = cv2.cvtColor(rect, cv2.COLOR_GRAY2BGR) if want_debug else None
         zero_d = np.zeros(5)
 
-        if ids is not None:
+        if tags:
             if want_debug:
-                self.aruco.drawDetectedMarkers(vis, corners, ids)
-            for c, tag_id in zip(corners, ids.ravel()):
-                img_pts = c.reshape(4, 2).astype(np.float64)
+                self.aruco.drawDetectedMarkers(vis, [c.reshape(1, 4, 2).astype(np.float32) for _, c in tags],
+                                               np.array([[i] for i, _ in tags], dtype=np.int32))
+            for tag_id, img_pts in tags:
                 solved = self.solve_pose(img_pts, K_rect)
                 if solved is None:
                     continue
@@ -252,7 +339,7 @@ class TagDetectorNode:
                 t = tvec.ravel()
                 pose = make_pose(R, t)
 
-                det = TagDetection(id=int(tag_id), size=self.tag_size, distance=float(np.linalg.norm(t)),
+                det = TagDetection(id=tag_id, size=self.tag_size, distance=float(np.linalg.norm(t)),
                                    pose=pose, orientation_reliable=reliable, corners=img_pts.ravel().tolist())
                 det_arr.detections.append(det)
                 cam_poses.append((R, t))
